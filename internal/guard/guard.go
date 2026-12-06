@@ -14,12 +14,14 @@ import (
 // ErrPanic is matched (with errors.Is) by every *PanicError.
 var ErrPanic = errors.New("recovered panic")
 
-// PanicError is a panic recovered while handling a server's reply.
+// PanicError is a panic recovered while handling a server's reply. Its
+// fields stay out of JSON: the stack is for logs, not for whoever asked
+// for the query.
 type PanicError struct {
 	// Value is what was passed to panic.
-	Value any
+	Value any `json:"-"`
 	// Stack is the panicking goroutine's stack trace.
-	Stack []byte
+	Stack []byte `json:"-"`
 }
 
 func (e *PanicError) Error() string { return fmt.Sprintf("%v: %v", ErrPanic, e.Value) }
