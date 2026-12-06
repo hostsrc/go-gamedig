@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 // Options control one query.
@@ -46,6 +48,10 @@ type Options struct {
 	Resolver Resolver
 	// Dial opens connections. Default net.Dialer.DialContext.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// NoResolve passes Host to Dial as it is, with no SRV or address
+	// lookup, so the caller's Dial resolves names (and every packet of the
+	// query goes through it).
+	NoResolve bool
 }
 
 // Player is one player in the merged result.
@@ -101,18 +107,25 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		var d net.Dialer
 		q.dial = d.DialContext
 	}
-	address, err := resolve(ctx, opts.Resolver, opts.Host, 0, q.debugf)
-	if err != nil {
-		return nil, err
+	address := opts.Host
+	if !opts.NoResolve {
+		var err error
+		if address, err = resolve(ctx, opts.Resolver, opts.Host, 0, q.debugf); err != nil {
+			return nil, err
+		}
 	}
 	q.address = address
 
+	// The sub-queries parse server replies in goroutines of their own, where
+	// a panic can't be recovered by the caller, so each one recovers and
+	// reports it as its error.
 	var vanilla, gamespy, bedrock *sub
 	var verr, gerr, berr error
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer guard.Recover(&verr)
 		vanilla, verr = q.queryJava(ctx)
 	}()
 	udpConn, uerr := q.dial(ctx, "udp", net.JoinHostPort(address, strconv.Itoa(opts.Port)))
@@ -121,10 +134,12 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			defer guard.Recover(&gerr)
 			gamespy, gerr = q.queryGamespy3(ctx)
 		}()
 		go func() {
 			defer wg.Done()
+			defer guard.Recover(&berr)
 			bedrock, berr = q.queryBedrock(ctx)
 		}()
 	} else {
@@ -135,6 +150,14 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		q.udp.close()
 	}
 	q.debugf("vanilla: %v, gamespy: %v, bedrock: %v", verr, gerr, berr)
+
+	// A panic is a reply that broke a parser: fail the query rather than
+	// return what the other sub-queries found.
+	for _, err := range []error{verr, gerr, berr} {
+		if errors.Is(err, guard.ErrPanic) {
+			return nil, err
+		}
+	}
 
 	// node-gamedig's attempt timer starts before the sub-queries' own, so
 	// a sub-query still running at the deadline fails the whole attempt

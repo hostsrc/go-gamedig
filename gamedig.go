@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 // Options select the server and control the query. The zero value of every
@@ -54,6 +56,25 @@ type Options struct {
 	KeepColors bool
 	// Debugf, when set, receives a trace of the query.
 	Debugf func(format string, args ...any)
+
+	// Dial, when set, opens every connection the query makes, UDP and TCP,
+	// in place of net.Dialer.DialContext, and the query sends nothing
+	// else: Minecraft skips its SRV and DNS lookups. network is "udp" or
+	// "tcp" and address is host:port with Options.Host as given, for every
+	// protocol, so a name is Dial's to resolve. A caller that filters
+	// addresses should resolve and check the name itself and pass the IP
+	// as Host: checking a name and passing it on leaves Dial a second,
+	// possibly different, lookup. The returned conn must
+	// behave like net.Dialer's: connected to address, so Write sends to it
+	// and Read returns only what it sends. Use it to bind source addresses
+	// or ports, or to wrap the conn. The query closes the conn when it is
+	// done.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// MaxResponseBytes caps the bytes read from the server over the whole
+	// Query call: every packet and connection of every attempt. When a read
+	// takes the total past the cap, the query stops and fails with an error
+	// that matches ErrResponseTooLarge. 0 means no cap.
+	MaxResponseBytes int
 }
 
 // Errors returned before any query is sent. Their messages match
@@ -66,6 +87,21 @@ var (
 	ErrUnsupported = errors.New("protocol not implemented yet")
 	ErrNoHost      = errors.New("no host given")
 )
+
+// Errors a query can fail with when the server misbehaves. They are
+// returned inside an *AttemptsError; check them with errors.Is.
+var (
+	// ErrResponseTooLarge means the server sent more than
+	// Options.MaxResponseBytes.
+	ErrResponseTooLarge = errors.New("response exceeds MaxResponseBytes")
+	// ErrPanic means a reply made the parser panic. The error is a
+	// *PanicError, which holds the stack trace.
+	ErrPanic = guard.ErrPanic
+)
+
+// PanicError is a panic recovered while handling a server's reply. Query
+// never lets one through: it fails the attempt with this error instead.
+type PanicError = guard.PanicError
 
 // Number is a numeric value that marshals like JavaScript's JSON.stringify:
 // NaN and ±Inf become null and -0 becomes 0. Untrusted servers can send any
@@ -155,6 +191,8 @@ type target struct {
 	Host string
 	Port int
 	Opts Options
+	// budget, when not nil, holds Opts.MaxResponseBytes across attempts.
+	budget *budget
 }
 
 // Address is host:port, with IPv6 hosts bracketed.
@@ -162,8 +200,32 @@ func (t target) Address() string { return net.JoinHostPort(t.Host, strconv.Itoa(
 
 // Dial connects to the target; network is "udp" or "tcp".
 func (t target) Dial(ctx context.Context, network string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, network, t.Address())
+	return t.dial(ctx, network, t.Address())
+}
+
+// dial opens a connection through Opts.Dial (default net.Dialer) and holds
+// its reads to the response budget. Protocols that resolve the address
+// themselves, like Minecraft, call it directly.
+func (t target) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := t.budget.check(); err != nil {
+		return nil, err
+	}
+	dial := t.Opts.Dial
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
+	}
+	conn, err := dial(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, fmt.Errorf("Options.Dial returned no connection for %s %s", network, address)
+	}
+	if t.budget != nil {
+		conn = &budgetConn{Conn: conn, budget: t.budget}
+	}
+	return conn, nil
 }
 
 // protocolFunc queries one target. It opens and closes its own
@@ -225,17 +287,22 @@ func Query(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
+	var b *budget
+	if opts.MaxResponseBytes > 0 {
+		b = &budget{max: int64(opts.MaxResponseBytes)}
+	}
 	var errs []error
 	for i, port := range order {
 		if port == 0 {
 			port = defaultPorts[game.Protocol]
 		}
-		res, err := attempt(ctx, run, opts, port)
+		res, err := attempt(ctx, run, opts, port, b)
 		if err == nil {
 			return res, nil
 		}
 		errs = append(errs, fmt.Errorf("attempt #%d port=%d: %w", i+1, port, err))
-		if ctx.Err() != nil {
+		// The budget covers the whole query, so a spent one ends it.
+		if ctx.Err() != nil || b.check() != nil {
 			break
 		}
 	}
@@ -273,7 +340,7 @@ func attemptPorts(game Game, opts Options) []int {
 	return ports
 }
 
-func attempt(ctx context.Context, run protocolFunc, opts Options, port int) (*Result, error) {
+func attempt(ctx context.Context, run protocolFunc, opts Options, port int, b *budget) (*Result, error) {
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("Invalid tcp/ip port: %d", port)
 	}
@@ -281,8 +348,17 @@ func attempt(ctx context.Context, run protocolFunc, opts Options, port int) (*Re
 	ctx, cancel := context.WithTimeout(ctx, opts.AttemptTimeout)
 	defer cancel()
 
-	res, err := run(ctx, target{Host: opts.Host, Port: port, Opts: opts})
+	res, err := runSafely(ctx, run, target{Host: opts.Host, Port: port, Opts: opts, budget: b})
+	// Over budget, the attempt fails even if the protocol got an answer
+	// (a Minecraft sub-query can) or reported the read error its own way.
+	if berr := b.check(); berr != nil {
+		return nil, berr
+	}
 	if err != nil {
+		var pe *PanicError
+		if errors.As(err, &pe) && opts.Debugf != nil {
+			opts.Debugf("recovered panic: %v\n%s", pe.Value, pe.Stack)
+		}
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
 			return nil, fmt.Errorf("Attempt - Timed out after %s", opts.AttemptTimeout)
 		}
@@ -295,6 +371,13 @@ func attempt(ctx context.Context, run protocolFunc, opts Options, port int) (*Re
 	// Many servers pad their name to sort first in server browsers.
 	res.Name = strings.TrimFunc(res.Name, isJSSpace)
 	return res, nil
+}
+
+// runSafely runs a protocol, turning a panic while it parses a reply into
+// a *PanicError.
+func runSafely(ctx context.Context, run protocolFunc, t target) (res *Result, err error) {
+	defer guard.Recover(&err)
+	return run(ctx, t)
 }
 
 // isJSSpace matches the characters JavaScript's String.prototype.trim

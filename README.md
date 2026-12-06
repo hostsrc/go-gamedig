@@ -135,7 +135,8 @@ func main() {
 }
 ```
 
-`Options` has the same settings as the command-line options above. The
+`Options` has the same settings as the command-line options above, plus
+two for [servers you don't trust](#querying-servers-you-dont-trust). The
 result turns into the same JSON as the command prints if you pass it to
 `encoding/json`.
 
@@ -145,6 +146,50 @@ is sent can be checked with `errors.Is`: `gamedig.ErrNoGame` (no game
 given), `gamedig.ErrUnknownGame` (unknown game name),
 `gamedig.ErrUnsupported` (game known but not supported yet) and
 `gamedig.ErrNoHost` (no address given).
+
+### Querying servers you don't trust
+
+If your program queries servers on behalf of other people, anyone can point
+it at a server that sends a hostile reply. Two Go-only options help, and
+both are off by default:
+
+| Option | What it does |
+|---|---|
+| `Dial func(ctx context.Context, network, address string) (net.Conn, error)` | Opens every connection the query makes, UDP and TCP, for every protocol, instead of `net.Dialer`. `network` is `"udp"` or `"tcp"`. Use it to send from a fixed source port range (for a firewall that only lets replies back to those ports), or to wrap the connection. It must return a connected socket, as `net.Dialer` does. The address is `Host:port` as you gave it, for every protocol, so a hostname is yours to resolve. With `Dial` set the query sends nothing else: Minecraft does no SRV or DNS lookup. |
+| `MaxResponseBytes int` | The most bytes the server may send back during one `Query` call, over every packet, connection and retry together. When a reply goes past it, the query stops and fails with an error that matches `gamedig.ErrResponseTooLarge`. 0 means no limit. |
+
+`Dial` gets the host exactly as you put it in `Host`. If that is a name,
+resolving it is up to `Dial`. So if you check addresses before you query
+(for example, to refuse private networks), resolve the name yourself, check
+the IP and put the IP in `Host`. If you check a name and pass the name on,
+`Dial` resolves it again, and the second answer can differ from the one you
+checked.
+
+For example, to send from ports 40000-40099 and accept at most 64 KB:
+
+```go
+var next atomic.Uint32
+
+res, err := gamedig.Query(ctx, gamedig.Options{
+	Type:             "counterstrike16",
+	Host:             "203.0.113.10",
+	Port:             27015,
+	MaxResponseBytes: 64 << 10,
+	Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		port := 40000 + int(next.Add(1)%100)
+		d := net.Dialer{LocalAddr: &net.UDPAddr{Port: port}}
+		if network == "tcp" {
+			d.LocalAddr = &net.TCPAddr{Port: port}
+		}
+		return d.DialContext(ctx, network, address)
+	},
+})
+```
+
+A reply that trips a bug in a parser never crashes your program: the query
+fails with an error that matches `gamedig.ErrPanic`. The error is a
+`*gamedig.PanicError` holding the stack trace, which is also passed to
+`Debugf`. Please report it.
 
 The Go API may still change before version 1.0.
 

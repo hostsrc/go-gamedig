@@ -8,10 +8,13 @@ import (
 	"errors"
 	"math"
 	"net"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hostsrc/go-gamedig/internal/fixture"
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 func TestReadVarintLikeNpm(t *testing.T) {
@@ -167,6 +170,33 @@ func TestResolveSRV(t *testing.T) {
 	}
 	if _, err := resolve(context.Background(), r, "nowhere.example", 0, debugf); err == nil {
 		t.Error("want an error for an unknown name")
+	}
+}
+
+// With NoResolve, a name goes to Dial as it is and nothing is looked up.
+func TestNoResolvePassesNameToDial(t *testing.T) {
+	r := &fakeResolver{}
+	var mu sync.Mutex
+	dialed := map[string]string{}
+	_, err := Query(context.Background(), Options{
+		Host: "mc.example.com", Port: 25565, SocketTimeout: 50 * time.Millisecond,
+		Resolver: r, NoResolve: true,
+		Dial: func(_ context.Context, network, address string) (net.Conn, error) {
+			mu.Lock()
+			dialed[network] = address
+			mu.Unlock()
+			return nil, errors.New("refused")
+		},
+	})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("looked up %v", r.calls)
+	}
+	want := map[string]string{"tcp": "mc.example.com:25565", "udp": "mc.example.com:25565"}
+	if !reflect.DeepEqual(dialed, want) {
+		t.Errorf("dialed %v, want %v", dialed, want)
 	}
 }
 
@@ -362,4 +392,31 @@ func FuzzBedrock(f *testing.F) {
 		res := merge(Options{Host: "h", Port: 1}, nil, nil, s)
 		checkJSON(t, res.Raw)
 	})
+}
+
+// panicConn panics on Read, as a bug while handling a datagram would.
+type panicConn struct{ net.Conn }
+
+func (panicConn) Read([]byte) (int, error)    { panic("bad datagram") }
+func (panicConn) Write(b []byte) (int, error) { return len(b), nil }
+func (panicConn) Close() error                { return nil }
+
+// A sub-query that starts waiting after the UDP reader died on a panic
+// still gets the panic, at once rather than at its timeout.
+func TestUDPReaderPanicReachesLateSubscribers(t *testing.T) {
+	m := newUDPMux(panicConn{}, func(string, ...any) {})
+	<-m.done
+	var rtt time.Duration
+	start := time.Now()
+	err := m.exchange(context.Background(), []byte{1}, 5*time.Second, &rtt, func([]byte) (bool, error) { return true, nil })
+	if !errors.Is(err, guard.ErrPanic) || time.Since(start) > time.Second {
+		t.Errorf("exchange: %v after %s, want ErrPanic at once", err, time.Since(start))
+	}
+	c := m.newConn()
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Read(make([]byte, 16)); !errors.Is(err, guard.ErrPanic) {
+		t.Errorf("subConn read: %v, want ErrPanic", err)
+	}
+	m.close()
 }
