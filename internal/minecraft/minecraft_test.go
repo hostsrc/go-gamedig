@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hostsrc/go-gamedig/internal/fixture"
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 func TestReadVarintLikeNpm(t *testing.T) {
@@ -391,4 +392,31 @@ func FuzzBedrock(f *testing.F) {
 		res := merge(Options{Host: "h", Port: 1}, nil, nil, s)
 		checkJSON(t, res.Raw)
 	})
+}
+
+// panicConn panics on Read, as a bug while handling a datagram would.
+type panicConn struct{ net.Conn }
+
+func (panicConn) Read([]byte) (int, error)    { panic("bad datagram") }
+func (panicConn) Write(b []byte) (int, error) { return len(b), nil }
+func (panicConn) Close() error                { return nil }
+
+// A sub-query that starts waiting after the UDP reader died on a panic
+// still gets the panic, at once rather than at its timeout.
+func TestUDPReaderPanicReachesLateSubscribers(t *testing.T) {
+	m := newUDPMux(panicConn{}, func(string, ...any) {})
+	<-m.done
+	var rtt time.Duration
+	start := time.Now()
+	err := m.exchange(context.Background(), []byte{1}, 5*time.Second, &rtt, func([]byte) (bool, error) { return true, nil })
+	if !errors.Is(err, guard.ErrPanic) || time.Since(start) > time.Second {
+		t.Errorf("exchange: %v after %s, want ErrPanic at once", err, time.Since(start))
+	}
+	c := m.newConn()
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Read(make([]byte, 16)); !errors.Is(err, guard.ErrPanic) {
+		t.Errorf("subConn read: %v, want ErrPanic", err)
+	}
+	m.close()
 }

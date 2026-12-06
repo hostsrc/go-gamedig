@@ -24,6 +24,11 @@ type udpMux struct {
 	mu   sync.Mutex
 	subs map[chan udpEvent]struct{}
 	done chan struct{}
+	// failed is closed when the reader stopped on a panic, which is then
+	// in err. Sub-queries check it as well as their queue, so none misses
+	// it: not one that subscribes later, nor one whose queue is full.
+	failed chan struct{}
+	err    error
 }
 
 type udpEvent struct {
@@ -41,7 +46,7 @@ const (
 var errUDPNetwork = errors.New("UDP")
 
 func newUDPMux(conn net.Conn, debug func(string, ...any)) *udpMux {
-	m := &udpMux{conn: conn, debug: debug, subs: map[chan udpEvent]struct{}{}, done: make(chan struct{})}
+	m := &udpMux{conn: conn, debug: debug, subs: map[chan udpEvent]struct{}{}, done: make(chan struct{}), failed: make(chan struct{})}
 	go m.read()
 	return m
 }
@@ -55,11 +60,12 @@ func (m *udpMux) close() {
 func (m *udpMux) read() {
 	defer close(m.done)
 	// A panic here (in Read or the debug hook) can't be recovered by the
-	// caller: fail every waiting sub-query with it instead and stop.
+	// caller: fail every sub-query with it instead and stop.
 	var perr error
 	defer func() {
 		if perr != nil {
-			m.broadcast(udpEvent{err: perr})
+			m.err = perr
+			close(m.failed)
 		}
 	}()
 	defer guard.Recover(&perr)
@@ -114,6 +120,11 @@ func (m *udpMux) exchange(ctx context.Context, pkt []byte, timeout time.Duration
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	select {
+	case <-m.failed:
+		return m.err
+	default:
+	}
 	m.debug("UDP--> %x", pkt)
 	start := time.Now()
 	if _, err := m.conn.Write(pkt); err != nil {
@@ -125,6 +136,8 @@ func (m *udpMux) exchange(ctx context.Context, pkt []byte, timeout time.Duration
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-m.failed:
+			return m.err
 		case <-timer.C:
 			return fmt.Errorf("UDP - Timed out after %s", timeout)
 		case ev := <-ch:
@@ -184,6 +197,11 @@ func (c *subConn) drain() {
 
 func (c *subConn) Read(b []byte) (int, error) {
 	for {
+		select {
+		case <-c.mux.failed:
+			return 0, c.mux.err
+		default:
+		}
 		c.mu.Lock()
 		dl := c.deadline
 		c.mu.Unlock()
@@ -203,6 +221,8 @@ func (c *subConn) Read(b []byte) (int, error) {
 				return 0, ev.err
 			}
 			return copy(b, ev.data), nil
+		case <-c.mux.failed:
+			return 0, c.mux.err
 		case <-c.wake: // the deadline changed
 		case <-timeout:
 			return 0, os.ErrDeadlineExceeded
