@@ -58,13 +58,14 @@ type Options struct {
 	Debugf func(format string, args ...any)
 
 	// Dial, when set, opens every connection the query makes, UDP and TCP,
-	// in place of net.Dialer.DialContext. network is "udp" or "tcp" and
-	// address is host:port; the host is Options.Host as given (it may be a
-	// name to resolve), except for Minecraft, which resolves names through
-	// SRV records itself and passes an IP. The returned conn must behave
-	// like net.Dialer's: connected to address, so Write sends to it and Read
-	// returns only what it sends. Use it to bind source addresses or ports,
-	// or to wrap the conn. The query closes the conn when it is done.
+	// in place of net.Dialer.DialContext, and the query sends nothing
+	// else: Minecraft skips its SRV and DNS lookups. network is "udp" or
+	// "tcp" and address is host:port with Options.Host as given, for every
+	// protocol, so a name is Dial's to resolve. The returned conn must
+	// behave like net.Dialer's: connected to address, so Write sends to it
+	// and Read returns only what it sends. Use it to bind source addresses
+	// or ports, or to wrap the conn. The query closes the conn when it is
+	// done.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 	// MaxResponseBytes caps the bytes read from the server over the whole
 	// Query call: every packet and connection of every attempt. When a read

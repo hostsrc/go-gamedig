@@ -155,7 +155,7 @@ both are off by default:
 
 | Option | What it does |
 |---|---|
-| `Dial func(ctx context.Context, network, address string) (net.Conn, error)` | Opens every connection the query makes, UDP and TCP, for every protocol, instead of `net.Dialer`. `network` is `"udp"` or `"tcp"`. Use it to send from a fixed source port range (for a firewall that only lets replies back to those ports), or to wrap the connection. It must return a connected socket, as `net.Dialer` does. The address is `Host:port` as you gave it, so a hostname is yours to resolve; Minecraft resolves names itself (SRV records, plain DNS) and passes an IP. |
+| `Dial func(ctx context.Context, network, address string) (net.Conn, error)` | Opens every connection the query makes, UDP and TCP, for every protocol, instead of `net.Dialer`. `network` is `"udp"` or `"tcp"`. Use it to send from a fixed source port range (for a firewall that only lets replies back to those ports), or to wrap the connection. It must return a connected socket, as `net.Dialer` does. The address is `Host:port` as you gave it, for every protocol, so a hostname is yours to resolve. With `Dial` set the query sends nothing else: Minecraft does no SRV or DNS lookup. |
 | `MaxResponseBytes int` | The most bytes the server may send back during one `Query` call, over every packet, connection and retry together. When a reply goes past it, the query stops and fails with an error that matches `gamedig.ErrResponseTooLarge`. 0 means no limit. |
 
 For example, to send from ports 40000-40099 and accept at most 64 KB:

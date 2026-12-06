@@ -21,6 +21,9 @@ func queryMinecraft(ctx context.Context, t target) (*Result, error) {
 		SocketTimeout: opts.SocketTimeout,
 		Debugf:        opts.Debugf,
 		Dial:          t.dial,
+		// The caller's Dial gets the name as given, as it does for every
+		// other protocol: no SRV or DNS lookup from here.
+		NoResolve: opts.Dial != nil,
 	})
 	if err != nil {
 		return nil, err

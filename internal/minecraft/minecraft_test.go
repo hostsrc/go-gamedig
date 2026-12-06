@@ -8,6 +8,8 @@ import (
 	"errors"
 	"math"
 	"net"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,6 +169,33 @@ func TestResolveSRV(t *testing.T) {
 	}
 	if _, err := resolve(context.Background(), r, "nowhere.example", 0, debugf); err == nil {
 		t.Error("want an error for an unknown name")
+	}
+}
+
+// With NoResolve, a name goes to Dial as it is and nothing is looked up.
+func TestNoResolvePassesNameToDial(t *testing.T) {
+	r := &fakeResolver{}
+	var mu sync.Mutex
+	dialed := map[string]string{}
+	_, err := Query(context.Background(), Options{
+		Host: "mc.example.com", Port: 25565, SocketTimeout: 50 * time.Millisecond,
+		Resolver: r, NoResolve: true,
+		Dial: func(_ context.Context, network, address string) (net.Conn, error) {
+			mu.Lock()
+			dialed[network] = address
+			mu.Unlock()
+			return nil, errors.New("refused")
+		},
+	})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("looked up %v", r.calls)
+	}
+	want := map[string]string{"tcp": "mc.example.com:25565", "udp": "mc.example.com:25565"}
+	if !reflect.DeepEqual(dialed, want) {
+		t.Errorf("dialed %v, want %v", dialed, want)
 	}
 }
 

@@ -48,6 +48,10 @@ type Options struct {
 	Resolver Resolver
 	// Dial opens connections. Default net.Dialer.DialContext.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// NoResolve passes Host to Dial as it is, with no SRV or address
+	// lookup, so the caller's Dial resolves names (and every packet of the
+	// query goes through it).
+	NoResolve bool
 }
 
 // Player is one player in the merged result.
@@ -103,9 +107,12 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		var d net.Dialer
 		q.dial = d.DialContext
 	}
-	address, err := resolve(ctx, opts.Resolver, opts.Host, 0, q.debugf)
-	if err != nil {
-		return nil, err
+	address := opts.Host
+	if !opts.NoResolve {
+		var err error
+		if address, err = resolve(ctx, opts.Resolver, opts.Host, 0, q.debugf); err != nil {
+			return nil, err
+		}
 	}
 	q.address = address
 
