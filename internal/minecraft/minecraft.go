@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 // Options control one query.
@@ -107,12 +109,16 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 	}
 	q.address = address
 
+	// The sub-queries parse server replies in goroutines of their own, where
+	// a panic can't be recovered by the caller, so each one recovers and
+	// reports it as its error.
 	var vanilla, gamespy, bedrock *sub
 	var verr, gerr, berr error
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer guard.Recover(&verr)
 		vanilla, verr = q.queryJava(ctx)
 	}()
 	udpConn, uerr := q.dial(ctx, "udp", net.JoinHostPort(address, strconv.Itoa(opts.Port)))
@@ -121,10 +127,12 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			defer guard.Recover(&gerr)
 			gamespy, gerr = q.queryGamespy3(ctx)
 		}()
 		go func() {
 			defer wg.Done()
+			defer guard.Recover(&berr)
 			bedrock, berr = q.queryBedrock(ctx)
 		}()
 	} else {
@@ -135,6 +143,14 @@ func Query(ctx context.Context, opts Options) (*Response, error) {
 		q.udp.close()
 	}
 	q.debugf("vanilla: %v, gamespy: %v, bedrock: %v", verr, gerr, berr)
+
+	// A panic is a reply that broke a parser: fail the query rather than
+	// return what the other sub-queries found.
+	for _, err := range []error{verr, gerr, berr} {
+		if errors.Is(err, guard.ErrPanic) {
+			return nil, err
+		}
+	}
 
 	// node-gamedig's attempt timer starts before the sub-queries' own, so
 	// a sub-query still running at the deadline fails the whole attempt

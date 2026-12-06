@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 // Options select the server and control the query. The zero value of every
@@ -66,6 +68,15 @@ var (
 	ErrUnsupported = errors.New("protocol not implemented yet")
 	ErrNoHost      = errors.New("no host given")
 )
+
+// ErrPanic means a reply made the parser panic. It is returned inside an
+// *AttemptsError; check it with errors.Is. The error is a *PanicError,
+// which holds the stack trace.
+var ErrPanic = guard.ErrPanic
+
+// PanicError is a panic recovered while handling a server's reply. Query
+// never lets one through: it fails the attempt with this error instead.
+type PanicError = guard.PanicError
 
 // Number is a numeric value that marshals like JavaScript's JSON.stringify:
 // NaN and ±Inf become null and -0 becomes 0. Untrusted servers can send any
@@ -281,8 +292,12 @@ func attempt(ctx context.Context, run protocolFunc, opts Options, port int) (*Re
 	ctx, cancel := context.WithTimeout(ctx, opts.AttemptTimeout)
 	defer cancel()
 
-	res, err := run(ctx, target{Host: opts.Host, Port: port, Opts: opts})
+	res, err := runSafely(ctx, run, target{Host: opts.Host, Port: port, Opts: opts})
 	if err != nil {
+		var pe *PanicError
+		if errors.As(err, &pe) && opts.Debugf != nil {
+			opts.Debugf("recovered panic: %v\n%s", pe.Value, pe.Stack)
+		}
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
 			return nil, fmt.Errorf("Attempt - Timed out after %s", opts.AttemptTimeout)
 		}
@@ -295,6 +310,13 @@ func attempt(ctx context.Context, run protocolFunc, opts Options, port int) (*Re
 	// Many servers pad their name to sort first in server browsers.
 	res.Name = strings.TrimFunc(res.Name, isJSSpace)
 	return res, nil
+}
+
+// runSafely runs a protocol, turning a panic while it parses a reply into
+// a *PanicError.
+func runSafely(ctx context.Context, run protocolFunc, t target) (res *Result, err error) {
+	defer guard.Recover(&err)
+	return run(ctx, t)
 }
 
 // isJSSpace matches the characters JavaScript's String.prototype.trim

@@ -9,6 +9,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/hostsrc/go-gamedig/internal/guard"
 )
 
 // udpMux shares one UDP socket between the GameSpy 3 and Bedrock
@@ -52,6 +54,15 @@ func (m *udpMux) close() {
 
 func (m *udpMux) read() {
 	defer close(m.done)
+	// A panic here (in Read or the debug hook) can't be recovered by the
+	// caller: fail every waiting sub-query with it instead and stop.
+	var perr error
+	defer func() {
+		if perr != nil {
+			m.broadcast(udpEvent{err: perr})
+		}
+	}()
+	defer guard.Recover(&perr)
 	buf := make([]byte, maxDatagram)
 	failures := 0
 	for {
@@ -70,14 +81,20 @@ func (m *udpMux) read() {
 			m.debug("<--UDP %x", buf[:n])
 			ev.data = bytes.Clone(buf[:n])
 		}
-		m.mu.Lock()
-		for ch := range m.subs {
-			select {
-			case ch <- ev:
-			default:
-			}
+		m.broadcast(ev)
+	}
+}
+
+// broadcast offers ev to every waiting sub-query, dropping it for those
+// whose queue is full.
+func (m *udpMux) broadcast(ev udpEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ch := range m.subs {
+		select {
+		case ch <- ev:
+		default:
 		}
-		m.mu.Unlock()
 	}
 }
 
