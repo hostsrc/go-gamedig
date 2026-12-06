@@ -61,7 +61,10 @@ type Options struct {
 	// in place of net.Dialer.DialContext, and the query sends nothing
 	// else: Minecraft skips its SRV and DNS lookups. network is "udp" or
 	// "tcp" and address is host:port with Options.Host as given, for every
-	// protocol, so a name is Dial's to resolve. The returned conn must
+	// protocol, so a name is Dial's to resolve. A caller that filters
+	// addresses should resolve and check the name itself and pass the IP
+	// as Host: checking a name and passing it on leaves Dial a second,
+	// possibly different, lookup. The returned conn must
 	// behave like net.Dialer's: connected to address, so Write sends to it
 	// and Read returns only what it sends. Use it to bind source addresses
 	// or ports, or to wrap the conn. The query closes the conn when it is
