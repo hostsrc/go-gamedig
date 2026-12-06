@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,19 +32,23 @@ func replyBytes(f *fixture.Fixture) int {
 }
 
 // queryFixture replays a fixture with opts adjusted by edit and returns the
-// normalized result as decoded JSON.
-func queryFixture(t *testing.T, f *fixture.Fixture, edit func(*Options)) (any, error) {
+// normalized result as decoded JSON, and the client addresses the fixture
+// server saw (fixture.Server.Sources).
+func queryFixture(t *testing.T, f *fixture.Fixture, edit func(*Options)) (v any, sources []string, err error) {
 	t.Helper()
 	srv, err := fixture.Serve(f.Exchanges)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() {
+		srv.Close()
+		sources = srv.Sources()
+	}()
 	opts := fixtureOptions(t, f, srv.Port())
 	edit(&opts)
 	res, err := Query(context.Background(), opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	b, err := json.Marshal(res)
 	if err != nil {
@@ -53,9 +59,80 @@ func queryFixture(t *testing.T, f *fixture.Fixture, edit func(*Options)) (any, e
 		t.Fatal(err)
 	}
 	b, _ = json.Marshal(fixture.Normalize(m, srv.Port()))
-	var v any
 	_ = json.Unmarshal(b, &v)
-	return v, nil
+	return v, nil, nil
+}
+
+var takenPorts sync.Map
+
+// freePort returns a loopback port that was free for both UDP and TCP a
+// moment ago and that no other test of this process got. It is picked
+// below the kernels' ephemeral ranges (Linux 32768+, macOS 49152+), so a
+// socket opened meanwhile without a port can't be given it.
+func freePort(t *testing.T) int {
+	t.Helper()
+	start := 20000 + rand.IntN(10000)
+	for i := range 1000 {
+		port := 20000 + (start-20000+i)%10000
+		if _, taken := takenPorts.LoadOrStore(port, true); taken {
+			continue
+		}
+		u, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		if err != nil {
+			continue
+		}
+		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		u.Close()
+		if err != nil {
+			continue
+		}
+		l.Close()
+		return port
+	}
+	t.Fatal("no free port")
+	return 0
+}
+
+// bindDial is a Dial that sends from 127.0.0.1:port, UDP and TCP alike,
+// and records the networks and addresses dialed.
+func bindDial(t *testing.T, port int, mu *sync.Mutex, dialed map[string]string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		dialed[network] = address
+		mu.Unlock()
+		d := net.Dialer{LocalAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}}
+		if network == "tcp" {
+			d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+		}
+		c, err := d.DialContext(ctx, network, address)
+		if err != nil {
+			t.Logf("dial %s %s from port %d: %v", network, address, port, err)
+		}
+		return c, err
+	}
+}
+
+// checkSources fails unless every packet and connection the fixture server
+// saw came from port, and each network the fixture uses was seen.
+func checkSources(t *testing.T, f *fixture.Fixture, sources []string, port int) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, s := range sources {
+		network, addr, _ := strings.Cut(s, " ")
+		seen[network] = true
+		if _, p, _ := net.SplitHostPort(addr); p != strconv.Itoa(port) {
+			t.Errorf("server saw %s, want only source port %d", s, port)
+		}
+	}
+	for _, e := range f.Exchanges {
+		network := "udp"
+		if e.IsTCP() {
+			network = "tcp"
+		}
+		if !seen[network] {
+			t.Errorf("server saw no %s from the client (sources %v)", network, sources)
+		}
+	}
 }
 
 // One fixture per protocol family. Every connection must go through
@@ -90,19 +167,9 @@ func TestDialHookAndCapPerProtocol(t *testing.T) {
 			}
 
 			var mu sync.Mutex
-			dialed := map[string]bool{}
-			got, err := queryFixture(t, f, func(o *Options) {
-				o.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-					mu.Lock()
-					dialed[network] = true
-					mu.Unlock()
-					if !strings.HasPrefix(address, "127.0.0.1:") {
-						t.Errorf("dial %s %s, want the fixture server", network, address)
-					}
-					var d net.Dialer
-					return d.DialContext(ctx, network, address)
-				}
-			})
+			dialed := map[string]string{}
+			port := freePort(t)
+			got, sources, err := queryFixture(t, f, func(o *Options) { o.Dial = bindDial(t, port, &mu, dialed) })
 			if err != nil {
 				t.Fatalf("with Dial: %v", err)
 			}
@@ -111,13 +178,15 @@ func TestDialHookAndCapPerProtocol(t *testing.T) {
 			}
 			mu.Lock()
 			for _, n := range tt.networks {
-				if !dialed[n] {
+				if !strings.HasPrefix(dialed[n], "127.0.0.1:") {
 					t.Errorf("%s connection did not go through Dial (dialed %v)", n, dialed)
 				}
 			}
 			mu.Unlock()
+			// Nothing reached the server except through Dial.
+			checkSources(t, f, sources, port)
 
-			got, err = queryFixture(t, f, func(o *Options) { o.MaxResponseBytes = replyBytes(f) })
+			got, _, err = queryFixture(t, f, func(o *Options) { o.MaxResponseBytes = replyBytes(f) })
 			if err != nil {
 				t.Fatalf("with MaxResponseBytes=%d: %v", replyBytes(f), err)
 			}
@@ -125,11 +194,53 @@ func TestDialHookAndCapPerProtocol(t *testing.T) {
 				t.Errorf("with MaxResponseBytes, output differs\n got: %v\nwant: %s", got, f.Expected)
 			}
 
-			_, err = queryFixture(t, f, func(o *Options) { o.MaxResponseBytes = 8 })
+			_, _, err = queryFixture(t, f, func(o *Options) { o.MaxResponseBytes = 8 })
 			if !errors.Is(err, ErrResponseTooLarge) {
 				t.Errorf("with MaxResponseBytes=8: err = %v, want ErrResponseTooLarge", err)
 			}
 		})
+	}
+}
+
+// With Dial set, a Minecraft host name goes to Dial as it is: no SRV or
+// DNS lookup (".invalid" never resolves, so any lookup would fail the
+// query), and every packet leaves from the port Dial binds.
+func TestDialMinecraftHostNameNotResolved(t *testing.T) {
+	f, err := fixture.Load(filepath.Join("testdata", "minecraft_bedrock_only.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := fixture.Serve(f.Exchanges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	opts := fixtureOptions(t, f, srv.Port())
+	opts.Host = "mc.gamedig.invalid"
+	port := freePort(t)
+	var mu sync.Mutex
+	dialed := map[string]string{}
+	bind := bindDial(t, port, &mu, dialed)
+	opts.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, p, _ := net.SplitHostPort(address)
+		if host != opts.Host {
+			t.Errorf("dial %s %s, want the name as given", network, address)
+		}
+		return bind(ctx, network, net.JoinHostPort("127.0.0.1", p))
+	}
+	res, err := Query(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Name == "" {
+		t.Errorf("res = %+v", res)
+	}
+	srv.Close()
+	checkSources(t, f, srv.Sources(), port)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dialed) != 2 {
+		t.Errorf("dialed %v, want tcp and udp", dialed)
 	}
 }
 
@@ -171,22 +282,12 @@ func newUDPFlood(t *testing.T, size, burst int) *udpFlood {
 
 func (s *udpFlood) port() int { return s.conn.LocalAddr().(*net.UDPAddr).Port }
 
-// freeUDPPort returns a loopback UDP port that was free a moment ago.
-func freeUDPPort(t *testing.T) int {
-	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	return c.LocalAddr().(*net.UDPAddr).Port
-}
-
 // A server that answers every request with far more than the cap stops
 // the query with ErrResponseTooLarge, and the attempts left are not made.
 // The dial hook binds the source port, which the server sees.
 func TestMaxResponseBytesStopsFloodingServer(t *testing.T) {
 	srv := newUDPFlood(t, 1400, 50)
-	src := freeUDPPort(t)
+	src := freePort(t)
 	var dials atomic.Int64
 	_, err := Query(context.Background(), Options{
 		Type: "protocol-valve", Host: "127.0.0.1", Port: srv.port(), GivenPortOnly: true,

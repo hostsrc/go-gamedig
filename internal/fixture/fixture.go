@@ -191,6 +191,7 @@ type Server struct {
 	mu        sync.Mutex
 	unmatched [][]byte
 	conns     map[net.Conn]struct{}
+	sources   map[string]struct{}
 	closed    bool
 	wg        sync.WaitGroup
 }
@@ -205,7 +206,8 @@ func Serve(exchanges []Exchange) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{conn: conn, ln: ln, exchanges: exchanges, used: make([]bool, len(exchanges)), conns: map[net.Conn]struct{}{}}
+	s := &Server{conn: conn, ln: ln, exchanges: exchanges, used: make([]bool, len(exchanges)),
+		conns: map[net.Conn]struct{}{}, sources: map[string]struct{}{}}
 	s.wg.Add(1)
 	go s.loop()
 	if ln != nil {
@@ -217,6 +219,18 @@ func Serve(exchanges []Exchange) (*Server, error) {
 
 // Port is the server's port, for UDP and TCP alike.
 func (s *Server) Port() int { return s.conn.LocalAddr().(*net.UDPAddr).Port }
+
+// Sources returns each client address that sent the server a datagram
+// or opened a TCP connection, as "udp 127.0.0.1:port" or "tcp ...".
+func (s *Server) Sources() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for a := range s.sources {
+		out = append(out, a)
+	}
+	return out
+}
 
 // Unmatched returns requests that matched no exchange.
 func (s *Server) Unmatched() [][]byte {
@@ -264,6 +278,7 @@ func (s *Server) loop() {
 		}
 		req := bytes.Clone(buf[:n])
 		s.mu.Lock()
+		s.sources["udp "+from.String()] = struct{}{}
 		var responses []Hex
 		matched := false
 		for i, e := range s.exchanges {
@@ -302,6 +317,7 @@ func (s *Server) accept() {
 			return
 		}
 		s.conns[c] = struct{}{}
+		s.sources["tcp "+c.RemoteAddr().String()] = struct{}{}
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go s.serveTCP(c)
